@@ -1,0 +1,254 @@
+# Plaii: compila y publica las versiones desde aquí (repo público: GitHub no gasta minutos).
+# El código está en el repo privado stronkel/plaii; se baja con el secreto PLAII_REPO_TOKEN
+# (token de grano fino solo para stronkel/plaii, permiso Contents: lectura y escritura —la escritura
+# es para dejar también la versión privada en sus Releases).
+# Cada hora mira si main de stronkel/plaii tiene un version_publica nuevo; también se lanza a mano.
+name: Compilar Plaii
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+    inputs:
+      forzar:
+        description: "Compilar aunque la versión ya esté publicada"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: compilar
+  cancel-in-progress: false
+
+env:
+  GODOT: "4.7.2"
+  GODOT_CPP: "c83a65144f01ad65b4fbbca76f1a4108d2fca1f2"
+  NUCLEOS: "mgba fceumm snes9x genesis_plus_gx mednafen_pce_fast pcsx_rearmed"
+  # El número tras el punto sigue al de las versiones que se compilaban en el repo privado (iban por .59).
+  DESFASE: 60
+
+jobs:
+  comprobar:
+    runs-on: ubuntu-24.04
+    outputs:
+      nueva: ${{ steps.mira.outputs.nueva }}
+      sha: ${{ steps.mira.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: stronkel/plaii
+          ref: main
+          token: ${{ secrets.PLAII_REPO_TOKEN }}
+      - id: mira
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORZAR: ${{ inputs.forzar }}
+        run: |
+          V="$(grep -oP 'version_publica="\K[^"]+' project.godot)"
+          ULTIMA="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName 2>/dev/null || true)"
+          ULTIMA="${ULTIMA#v}"; ULTIMA="${ULTIMA%%.*}"
+          echo "En main: $V · publicada: ${ULTIMA:-ninguna}"
+          echo "sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+          if [ "$FORZAR" = "true" ] || [ "$V" != "$ULTIMA" ]; then echo "nueva=true" >> $GITHUB_OUTPUT; else echo "nueva=false" >> $GITHUB_OUTPUT; fi
+
+  extension:
+    needs: comprobar
+    if: needs.comprobar.outputs.nueva == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: stronkel/plaii
+          ref: ${{ needs.comprobar.outputs.sha }}
+          token: ${{ secrets.PLAII_REPO_TOKEN }}
+      - name: godot-cpp
+        run: |
+          git init addons/plaii_libretro/godot-cpp
+          cd addons/plaii_libretro/godot-cpp
+          git remote add origin https://github.com/godotengine/godot-cpp
+          git fetch --depth 1 origin "$GODOT_CPP"
+          git checkout FETCH_HEAD
+          git submodule update --init --depth 1
+      - name: Herramientas
+        run: sudo apt-get update && sudo apt-get install -y scons mingw-w64
+      - name: Compilar
+        working-directory: addons/plaii_libretro/fuente
+        run: |
+          for p in linux "windows use_mingw=yes"; do
+            scons -j4 platform=$p target=template_release api_version=4.7 build_profile=perfil.json
+          done
+          ls -la bin
+      - name: Compilar para Android (arm64)
+        continue-on-error: true
+        working-directory: addons/plaii_libretro/fuente
+        run: |
+          NDK_VER="$(basename "$ANDROID_NDK_LATEST_HOME")"
+          scons -j4 platform=android arch=arm64 target=template_release api_version=4.7 build_profile=perfil.json ndk_version="$NDK_VER"
+          ls -la bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extension
+          path: addons/plaii_libretro/fuente/bin/*
+
+  exportar:
+    needs: [comprobar, extension]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: stronkel/plaii
+          ref: ${{ needs.comprobar.outputs.sha }}
+          token: ${{ secrets.PLAII_REPO_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: extension
+          path: addons/plaii_libretro/bin
+      - name: Godot y plantillas
+        run: |
+          base=https://github.com/godotengine/godot/releases/download/${GODOT}-stable
+          curl -sSL -o godot.zip $base/Godot_v${GODOT}-stable_linux.x86_64.zip && unzip -q godot.zip
+          curl -sSL -o plantillas.tpz $base/Godot_v${GODOT}-stable_export_templates.tpz
+          mkdir -p ~/.local/share/godot/export_templates/${GODOT}.stable
+          unzip -q plantillas.tpz -d tmp && mv tmp/templates/* ~/.local/share/godot/export_templates/${GODOT}.stable/
+          echo "GODOT_BIN=$PWD/Godot_v${GODOT}-stable_linux.x86_64" >> $GITHUB_ENV
+      - name: Apps de nube de Plaii (secreto PLAII_NUBE_JSON, opcional)
+        env:
+          NUBE: ${{ secrets.PLAII_NUBE_JSON }}
+        run: |
+          if [ -n "$NUBE" ]; then printf '%s' "$NUBE" > config/nube.json; echo "nube.json incluido"; fi
+      - name: Exportar
+        run: |
+          mkdir -p salida/windows salida/linux
+          $GODOT_BIN --headless --path . --import || true
+          $GODOT_BIN --headless --path . --export-release "Windows" salida/windows/Plaii.exe
+          $GODOT_BIN --headless --path . --export-release "Linux" salida/linux/Plaii.x86_64
+          chmod +x salida/linux/Plaii.x86_64
+      - name: Núcleos (buildbot de libretro) y textos
+        run: |
+          VERSION="$(grep -oP 'version_publica="\K[^"]+' project.godot).$((GITHUB_RUN_NUMBER + DESFASE))"
+          echo "VERSION=$VERSION" >> $GITHUB_ENV
+          NOVEDADES="$(git log -1 --pretty=%s)"
+          for so in windows linux; do
+            mkdir -p salida/$so/nucleos
+            ext=$([ $so = windows ] && echo dll || echo so)
+            for n in $NUCLEOS; do
+              curl -sSL -o n.zip https://buildbot.libretro.com/nightly/$so/x86_64/latest/${n}_libretro.$ext.zip && unzip -qo n.zip -d salida/$so/nucleos && rm n.zip
+            done
+            cp herramientas/licencias/LICENCIA-*.txt salida/$so/nucleos/
+            cp LEEME-nucleos.txt config/nube.example.json salida/$so/
+            if [ $so = windows ]; then PLAT="Windows"; ABRIR="Abrir: Plaii.exe (Windows puede avisar: «Más información» → «Ejecutar de todas formas»)."
+            else PLAT="Linux · Steam Deck"; ABRIR="Abrir: Plaii.x86_64 (si no arranca: chmod +x Plaii.x86_64)."; fi
+            sed -e "s|{VERSION}|$VERSION|" -e "s|{PLATAFORMA}|$PLAT|" -e "s|{ABRIR}|$ABRIR|" -e "s|{NOVEDADES}|$NOVEDADES|" \
+              herramientas/LEEME-plantilla.txt > salida/$so/LEEME.txt
+          done
+          # Versión pública (repo stronkel/plaii-versiones): sin el paquete de iconos y marcos de consola,
+          # que aún no tiene permiso para repartirse en abierto. La privada lo lleva suelto en
+          # incluido/consolas (una actualización pública no lo borra: se copia encima sin borrar).
+          mkdir -p publico
+          sudo apt-get install -y -qq nsis > /dev/null
+          # Por cada destino (público sin el paquete de consolas; privado con él):
+          #  · Plaii-windows / Plaii-linux-steamdeck: lo que baja el actualizador de dentro de Plaii.
+          #  · Plaii-instalador-windows-…exe: instalador (en %LOCALAPPDATA%\Plaii, sin administrador).
+          #  · Plaii-portatil-win64-…zip: con portable.txt (datos junto al programa). Su nombre no lleva
+          #    «windows» para que el actualizador de la v46/v47 no lo coja y cambie dónde se guardan los datos.
+          empaquetar() {
+            d=$1
+            (cd salida/windows && zip -qr $d/Plaii-windows-$VERSION.zip .)
+            (cd salida/linux && zip -qr $d/Plaii-linux-steamdeck-$VERSION.zip .)
+            makensis -V2 -DVERSION=$VERSION -DORIGEN=$PWD/salida/windows -DSALIDA=$d/Plaii-instalador-windows-$VERSION.exe herramientas/instalador.nsi
+            cp herramientas/portable.txt salida/windows/
+            (cd salida/windows && zip -qr $d/Plaii-portatil-win64-$VERSION.zip .)
+            rm salida/windows/portable.txt
+          }
+          # Arte de consola público (marcos de Antonio): en todas las versiones, en su propia carpeta.
+          # Sin los .import que Godot crea junto a cada imagen (fuera del .pck no sirven de nada).
+          for so in windows linux; do mkdir -p salida/$so/incluido && cp -r incluido/consolas_publico salida/$so/incluido/; done
+          find salida -name "*.import" -delete
+          empaquetar $PWD/publico
+          for so in windows linux; do mkdir -p salida/$so/incluido && cp -r incluido/consolas salida/$so/incluido/; done
+          find salida -name "*.import" -delete
+          empaquetar $PWD
+      - name: Publicar la privada (en stronkel/plaii)
+        env:
+          GH_TOKEN: ${{ secrets.PLAII_REPO_TOKEN }}
+        run: |
+          gh release create "v$VERSION" Plaii-*.zip Plaii-*.exe -R stronkel/plaii --title "Plaii $VERSION" --notes "$(git log -1 --pretty=%B)" --target "${{ needs.comprobar.outputs.sha }}" \
+            || echo "No se pudo dejar la privada en stronkel/plaii (¿el token es solo de lectura?)"
+      - name: Publicar en abierto (para que cualquiera se actualice desde Plaii)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s\n' "**¿Qué bajo?**" "" \
+            "- **Windows:** \`Plaii-instalador-windows-$VERSION.exe\` (recomendado). Sin instalar: \`Plaii-portatil-win64-$VERSION.zip\` (descomprimir y abrir Plaii.exe; guarda todo en su carpeta)." \
+            "- **Steam Deck / Linux:** \`Plaii-linux-steamdeck-$VERSION.zip\`." \
+            "- \`Plaii-windows-$VERSION.zip\`: lo usa Plaii para actualizarse solo; no hace falta bajarlo." "" \
+            "Novedades: $(git log -1 --pretty=%s)" > notas.md
+          gh release create "v$VERSION" publico/* -R stronkel/plaii-versiones --title "Plaii $VERSION" --notes-file notas.md
+
+  # Android: APK con la extensión, el plugin de la segunda pantalla y sin núcleos (se descargan
+  # dentro de Plaii). Si algo falla aquí, las versiones de PC salen igual.
+  android:
+    needs: [comprobar, exportar]
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    timeout-minutes: 45   # la exportación del APK se quedaba colgada 6 h (hasta que GitHub la cancelaba)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: stronkel/plaii
+          ref: ${{ needs.comprobar.outputs.sha }}
+          token: ${{ secrets.PLAII_REPO_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: extension
+          path: addons/plaii_libretro/bin
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Plugin de la segunda pantalla (.aar)
+        working-directory: android/plaii_pantallas
+        run: |
+          gradle assembleRelease
+          cp build/outputs/aar/plaii_pantallas-release.aar ../../addons/plaii_pantallas/bin/
+      - name: Godot, plantillas y plantilla de Android
+        run: |
+          base=https://github.com/godotengine/godot/releases/download/${GODOT}-stable
+          curl -sSL -o godot.zip $base/Godot_v${GODOT}-stable_linux.x86_64.zip && unzip -q godot.zip
+          curl -sSL -o plantillas.tpz $base/Godot_v${GODOT}-stable_export_templates.tpz
+          mkdir -p ~/.local/share/godot/export_templates/${GODOT}.stable
+          unzip -q plantillas.tpz -d tmp && mv tmp/templates/* ~/.local/share/godot/export_templates/${GODOT}.stable/
+          echo "GODOT_BIN=$PWD/Godot_v${GODOT}-stable_linux.x86_64" >> $GITHUB_ENV
+          keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          echo "GODOT_ANDROID_KEYSTORE_DEBUG_PATH=$PWD/debug.keystore" >> $GITHUB_ENV
+          echo "GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey" >> $GITHUB_ENV
+          echo "GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android" >> $GITHUB_ENV
+          mkdir -p ~/.config/godot
+          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/android_sdk_path = "%s"\nexport/android/java_sdk_path = "%s"\n' "$ANDROID_HOME" "$JAVA_HOME" > ~/.config/godot/editor_settings-4.7.tres
+      - name: Apps de nube de Plaii (secreto PLAII_NUBE_JSON, opcional)
+        env:
+          NUBE: ${{ secrets.PLAII_NUBE_JSON }}
+        run: |
+          if [ -n "$NUBE" ]; then printf '%s' "$NUBE" > config/nube.json; echo "nube.json incluido"; fi
+      - name: Exportar APK
+        run: |
+          $GODOT_BIN --headless --path . --import || true
+          $GODOT_BIN --headless --path . --install-android-build-template
+          mkdir -p salida
+          $GODOT_BIN --headless --path . --export-debug "Android" salida/Plaii.apk
+          ls -la salida
+      - name: Subir a la versión
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOKEN_PRIVADO: ${{ secrets.PLAII_REPO_TOKEN }}
+        run: |
+          VERSION="$(grep -oP 'version_publica="\K[^"]+' project.godot).$((GITHUB_RUN_NUMBER + DESFASE))"
+          mv salida/Plaii.apk "Plaii-android-$VERSION.apk"
+          gh release upload "v$VERSION" "Plaii-android-$VERSION.apk" -R "$GITHUB_REPOSITORY"
+          GH_TOKEN="$TOKEN_PRIVADO" gh release upload "v$VERSION" "Plaii-android-$VERSION.apk" -R stronkel/plaii || true
