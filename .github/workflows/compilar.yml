@@ -36,12 +36,19 @@ jobs:
       nueva: ${{ steps.mira.outputs.nueva }}
       sha: ${{ steps.mira.outputs.sha }}
     steps:
+      - id: token
+        env:
+          T: ${{ secrets.PLAII_REPO_TOKEN }}
+        run: |
+          if [ -z "$T" ]; then echo "Falta el secreto PLAII_REPO_TOKEN: no se compila."; echo "hay=no" >> $GITHUB_OUTPUT; else echo "hay=si" >> $GITHUB_OUTPUT; fi
       - uses: actions/checkout@v4
+        if: steps.token.outputs.hay == 'si'
         with:
           repository: stronkel/plaii
           ref: main
           token: ${{ secrets.PLAII_REPO_TOKEN }}
       - id: mira
+        if: steps.token.outputs.hay == 'si'
         env:
           GH_TOKEN: ${{ github.token }}
           FORZAR: ${{ inputs.forzar }}
